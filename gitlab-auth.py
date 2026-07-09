@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""
+GitLab authentication harvester for Wazuh.
+
+WHY THIS EXISTS
+---------------
+On GitLab CE (the free edition) the structured audit log `audit_json.log` only
+records "a small number of audit events" (see docs.gitlab.com -> Administration ->
+Log system). Most authentication auditing - and audit event streaming - is a
+Premium/Ultimate feature, so on CE successful and failed WEB logins are NOT
+reliably captured in `audit_json.log`.
+
+They ARE, however, visible in GitLab's NGINX access log: every web sign-in is a
+`POST /users/sign_in` whose HTTP status tells you the outcome (302 = success /
+redirect after login, 4xx = failed), regardless of edition. That log is the
+robust, edition-independent source of truth for GitLab auth.
+
+The catch: the NGINX access log is dominated by CI runner polling
+(`POST /api/v4/jobs/request`, potentially thousands of lines per minute), so
+shipping it raw to Wazuh is impractical.
+
+WHAT THIS DOES
+--------------
+This harvester tails ONLY the new bytes of the GitLab NGINX access log
+(byte-offset tracked in a small state file; seeded to EOF on first run so there
+is no multi-GB backfill; reset to 0 on rotation), keeps ONLY the auth-related
+endpoints, DROPS the CI-runner polling noise, and writes clean one-line JSON
+events that Wazuh reads via a <localfile> in JSON format:
+
+    {"app":"gitlab_auth","gitlab_action":"login_success","srcip":"...",
+     "method":"POST","path":"/users/sign_in","status":"302","gitlab_ua":"..."}
+
+`gitlab_action` is one of:
+    login_success / login_failed
+    twofactor_ok / twofactor_failed
+    password_reset
+    signup
+    oauth_ok / oauth_failed
+
+Run it from cron every few minutes (see README).
+
+CONFIGURATION (environment variables)
+-------------------------------------
+GITLAB_ACCESS_LOG  Path to the GitLab NGINX access log to tail.
+                   Default: /var/log/gitlab/nginx/gitlab_access.log
+                     - Omnibus / .deb / .rpm install: that default path.
+                     - Docker (official gitlab/gitlab-ce image) with a named
+                       volume for logs, read from the host, e.g.:
+                       /var/lib/docker/volumes/<volume>/_data/nginx/gitlab_access.log
+GITLAB_AUTH_LOG    Path of the clean JSON output Wazuh will read.
+                   Default: /var/log/wazuh-gitlab-auth.log
+GITLAB_AUTH_STATE  Path of the byte-offset state file.
+                   Default: /var/lib/wazuh-gitlab/gitlab-auth.state
+                   (falls back to <GITLAB_AUTH_LOG>.state if that dir is not
+                   writable)
+
+No secrets, tokens or GitLab API access are required: this only reads a log file.
+"""
+import os
+import re
+import json
+
+# --- Configuration (override via environment variables) ---------------------
+LOG = os.environ.get("GITLAB_ACCESS_LOG", "/var/log/gitlab/nginx/gitlab_access.log")
+OUT = os.environ.get("GITLAB_AUTH_LOG", "/var/log/wazuh-gitlab-auth.log")
+STATE = os.environ.get("GITLAB_AUTH_STATE", "/var/lib/wazuh-gitlab/gitlab-auth.state")
+
+# Make sure the state directory exists; if we cannot create it (e.g. no write
+# access to /var/lib), keep the state next to the output log instead.
+try:
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+except OSError:
+    STATE = OUT + ".state"
+
+# GitLab NGINX "combined"-style access log line:
+#   IP - user [time] "METHOD PATH HTTP/x" STATUS bytes "referer" "user-agent"
+LINE = re.compile(
+    r'^(\S+) \S+ \S+ \[[^\]]+\] '
+    r'"(GET|POST|PUT|DELETE|PATCH) (\S+) HTTP/[0-9.]+" '
+    r'(\d{3}) \S+ "[^"]*" "([^"]*)"'
+)
+
+# Auth endpoints we care about. A POST here is a real auth action; we drop GET
+# (form / page loads) and everything else - including the huge CI-runner poll
+# POST /api/v4/jobs/request, which never matches this pattern.
+AUTH = re.compile(
+    r'^(/users/sign_in'
+    r'|/users/password'
+    r'|/users/sign_up'
+    r'|/users(/two_factor)?'
+    r'|/oauth/(token|authorize))\b'
+)
+
+
+def classify(method, path, status):
+    """Map an auth endpoint hit to a gitlab_action, or None to drop it."""
+    if method != "POST":
+        return None
+    if re.match(r'^/users/sign_in', path):
+        return "login_success" if status in ("302", "200") else "login_failed"
+    if re.match(r'^/users/password', path):
+        return "password_reset"
+    if re.match(r'^/users/sign_up', path):
+        return "signup"
+    if re.match(r'^/users/two_factor', path):
+        return "twofactor_ok" if status in ("302", "200") else "twofactor_failed"
+    if re.match(r'^/oauth/', path):
+        return "oauth_ok" if status in ("200", "302") else "oauth_failed"
+    return None
+
+
+def main():
+    # Load previous byte offset (if any).
+    state = {}
+    if os.path.exists(STATE):
+        try:
+            with open(STATE) as fh:
+                state = json.load(fh)
+        except Exception:
+            state = {}
+
+    try:
+        size = os.path.getsize(LOG)
+    except OSError:
+        print(f"gitlab-auth: access log not found at {LOG}")
+        return
+
+    # First run: start at EOF (no backfill of the historical, multi-GB log).
+    off = int(state.get("offset", size))
+    # File smaller than our offset => it was rotated/truncated: restart at 0.
+    if off > size:
+        off = 0
+
+    with open(LOG, "rb") as f:
+        f.seek(off)
+        chunk = f.read()
+        newoff = f.tell()
+
+    total = 0
+    with open(OUT, "a") as out:
+        for raw in chunk.decode("utf-8", "replace").splitlines():
+            m = LINE.match(raw)
+            if not m:
+                continue
+            srcip, method, path, status, ua = m.groups()
+            if not AUTH.match(path):
+                continue
+            action = classify(method, path, status)
+            if not action:
+                continue
+            event = {
+                "app": "gitlab_auth",
+                "gitlab_action": action,
+                "srcip": srcip,
+                "method": method,
+                "path": path.split("?")[0],   # strip query string
+                "status": status,
+                "gitlab_ua": ua[:120],
+            }
+            out.write(json.dumps(event, ensure_ascii=False) + "\n")
+            total += 1
+
+    state["offset"] = newoff
+    with open(STATE, "w") as fh:
+        json.dump(state, fh)
+
+    print(f"gitlab-auth: {total} auth event(s) | offset {off}->{newoff} "
+          f"(chunk {newoff - off}B)")
+
+
+if __name__ == "__main__":
+    main()

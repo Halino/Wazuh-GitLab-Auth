@@ -1,0 +1,32 @@
+# Sample gitlab-auth.py output for testing with wazuh-logtest.
+# These are the clean JSON lines the harvester writes to GITLAB_AUTH_LOG
+# (default /var/log/wazuh-gitlab-auth.log), NOT raw NGINX lines.
+#
+# Run: /var/ossec/bin/wazuh-logtest
+# Then paste any JSON line below (without the leading "# " comment prefix).
+# Wazuh decodes it with its built-in json decoder; rule 110900 matches on
+# decoded_as=json + app=gitlab_auth, then the child rules fire.
+#
+# IP addresses are RFC 5737 documentation ranges (203.0.113.0/24, 198.51.100.0/24).
+
+# ---- Successful web login (rule 110900 -> 110901) ----
+{"app":"gitlab_auth","gitlab_action":"login_success","srcip":"203.0.113.10","method":"POST","path":"/users/sign_in","status":"302","gitlab_ua":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+
+# ---- Failed web login (rule 110900 -> 110902, T1078) ----
+{"app":"gitlab_auth","gitlab_action":"login_failed","srcip":"198.51.100.23","method":"POST","path":"/users/sign_in","status":"422","gitlab_ua":"Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+# ---- Failed two-factor (rule 110900 -> 110902, T1078) ----
+{"app":"gitlab_auth","gitlab_action":"twofactor_failed","srcip":"198.51.100.23","method":"POST","path":"/users/two_factor","status":"422","gitlab_ua":"Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+# ---- Password reset request (rule 110900 -> 110904) ----
+{"app":"gitlab_auth","gitlab_action":"password_reset","srcip":"203.0.113.55","method":"POST","path":"/users/password","status":"302","gitlab_ua":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
+
+# ---- Self sign-up (rule 110900 -> 110904) ----
+{"app":"gitlab_auth","gitlab_action":"signup","srcip":"203.0.113.77","method":"POST","path":"/users/sign_up","status":"302","gitlab_ua":"Mozilla/5.0 (X11; Linux x86_64)"}
+
+# ---- OAuth token grant (rule 110900 only; informational) ----
+{"app":"gitlab_auth","gitlab_action":"oauth_ok","srcip":"203.0.113.90","method":"POST","path":"/oauth/token","status":"200","gitlab_ua":"GitLab-Runner/16.0.0"}
+
+# To exercise the brute-force correlation:
+# - Paste the "login_failed" line above 5+ times within 120 s, keeping the same
+#   srcip (198.51.100.23), to trigger rule 110903 (BRUTE FORCE, T1110).

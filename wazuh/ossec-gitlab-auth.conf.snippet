@@ -1,0 +1,32 @@
+<!--
+  Snippet for ossec.conf (inside <ossec_config>) on the Wazuh manager or on the
+  agent running gitlab-auth.py, so Wazuh ingests the clean JSON the harvester
+  writes.
+
+  gitlab-auth.py tails GitLab's NGINX access log and writes one JSON object per
+  auth event to GITLAB_AUTH_LOG (default /var/log/wazuh-gitlab-auth.log). Point
+  a <localfile> with log_format "json" at that file.
+-->
+
+<localfile>
+  <log_format>json</log_format>
+  <location>/var/log/wazuh-gitlab-auth.log</location>
+</localfile>
+
+<!--
+  Optional: in parallel you can still collect GitLab's structured audit log for
+  the few audit events CE does record (project/group membership changes, some
+  settings changes). It does NOT reliably contain web logins on CE - that is why
+  gitlab-auth.py exists - but the membership/settings events it holds are useful.
+
+  Omnibus path shown; adjust for a Docker volume mount.
+
+  <localfile>
+    <log_format>json</log_format>
+    <location>/var/log/gitlab/gitlab-rails/audit_json.log</location>
+  </localfile>
+
+  Rules for gitlab_auth_rules.xml load automatically from /var/ossec/etc/rules/.
+  No decoder file is needed: events are plain JSON, decoded by Wazuh's built-in
+  json decoder (rule 110900 keys on decoded_as json + field app=gitlab_auth).
+-->

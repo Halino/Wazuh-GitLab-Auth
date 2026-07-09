@@ -1,0 +1,62 @@
+<!--
+  GitLab authentication rules for Wazuh.
+  Rule IDs 110900-110904 (a dedicated block to avoid clashes with other rulesets).
+
+  These match the clean JSON events written by gitlab-auth.py, which are derived
+  from GitLab's NGINX access log. On GitLab CE the structured audit_json.log does
+  NOT reliably record web logins (most auth auditing is Premium), so the NGINX
+  access log is the robust, edition-independent source for login success/failure.
+
+  Caveat: srcip is whatever GitLab's NGINX sees. Behind a reverse proxy or load
+  balancer it may be the proxy IP unless real_ip / X-Forwarded-For handling is
+  configured in GitLab's NGINX (nginx['real_ip_trusted_addresses'] etc.).
+-->
+<group name="gitlab,">
+
+  <!-- Grouping rule: any decoded GitLab auth JSON event from the harvester. -->
+  <rule id="110900" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="app">^gitlab_auth$</field>
+    <description>GitLab auth event (nginx).</description>
+    <group>gitlab,</group>
+  </rule>
+
+  <!-- Successful web login (POST /users/sign_in -> 302/200). -->
+  <rule id="110901" level="3">
+    <if_sid>110900</if_sid>
+    <field name="gitlab_action">^login_success$</field>
+    <description>GitLab: LOGIN OK from $(srcip)</description>
+    <group>gitlab,authentication_success,</group>
+  </rule>
+
+  <!-- Failed web login or failed two-factor. -->
+  <rule id="110902" level="6">
+    <if_sid>110900</if_sid>
+    <field name="gitlab_action" type="pcre2">^(login_failed|twofactor_failed)$</field>
+    <description>GitLab: LOGIN FAILED from $(srcip) [$(path) $(status)]</description>
+    <group>gitlab,authentication_failed,</group>
+    <mitre>
+      <id>T1078</id>
+    </mitre>
+  </rule>
+
+  <!-- Brute force: repeated failed logins from the same source. -->
+  <rule id="110903" level="10" frequency="5" timeframe="120">
+    <if_matched_sid>110902</if_matched_sid>
+    <same_source_ip />
+    <description>GitLab: BRUTE FORCE login from $(srcip)</description>
+    <group>gitlab,authentication_failures,</group>
+    <mitre>
+      <id>T1110</id>
+    </mitre>
+  </rule>
+
+  <!-- Account actions worth a look: password reset request or self sign-up. -->
+  <rule id="110904" level="4">
+    <if_sid>110900</if_sid>
+    <field name="gitlab_action" type="pcre2">^(password_reset|signup)$</field>
+    <description>GitLab: $(gitlab_action) from $(srcip) - account action, verify if expected</description>
+    <group>gitlab,</group>
+  </rule>
+
+</group>
