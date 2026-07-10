@@ -26,3 +26,10 @@ All notable changes to this project will be documented in this file.
 - `wazuh/ossec-gitlab-auth.conf.snippet` (JSON `localfile`, plus optional
   parallel `audit_json.log` collection), `tests/sample_logs.txt`, MIT LICENSE,
   `.gitignore`.
+
+### Fixed
+- `gitlab-auth.py`: classify `POST /users/sign_in` and `/users/two_factor` as success on
+  HTTP **302 only**. GitLab returns **200** when the login form is re-rendered with an error
+  (e.g. a wrong password), so the previous `302|200 = success` logic recorded failed logins —
+  including brute-force attempts — as successful. OAuth is unchanged (its token endpoint
+  legitimately returns 200 on success).

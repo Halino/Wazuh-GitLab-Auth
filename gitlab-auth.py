@@ -11,9 +11,9 @@ Premium/Ultimate feature, so on CE successful and failed WEB logins are NOT
 reliably captured in `audit_json.log`.
 
 They ARE, however, visible in GitLab's NGINX access log: every web sign-in is a
-`POST /users/sign_in` whose HTTP status tells you the outcome (302 = success /
-redirect after login, 4xx = failed), regardless of edition. That log is the
-robust, edition-independent source of truth for GitLab auth.
+`POST /users/sign_in` whose HTTP status tells you the outcome: 302 = success
+(redirect after login); 200 = the login form re-rendered with an error = FAILED
+(a wrong password returns 200, NOT 4xx). Edition-independent source of truth.
 
 The catch: the NGINX access log is dominated by CI runner polling
 (`POST /api/v4/jobs/request`, potentially thousands of lines per minute), so
@@ -97,13 +97,13 @@ def classify(method, path, status):
     if method != "POST":
         return None
     if re.match(r'^/users/sign_in', path):
-        return "login_success" if status in ("302", "200") else "login_failed"
+        return "login_success" if status == "302" else "login_failed"
     if re.match(r'^/users/password', path):
         return "password_reset"
     if re.match(r'^/users/sign_up', path):
         return "signup"
     if re.match(r'^/users/two_factor', path):
-        return "twofactor_ok" if status in ("302", "200") else "twofactor_failed"
+        return "twofactor_ok" if status == "302" else "twofactor_failed"
     if re.match(r'^/oauth/', path):
         return "oauth_ok" if status in ("200", "302") else "oauth_failed"
     return None
