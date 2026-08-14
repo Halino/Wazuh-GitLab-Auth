@@ -96,6 +96,12 @@ harvester.
 On first run the harvester seeds to EOF and emits nothing; from the next run it
 reports only the new auth events since the last offset.
 
+The cursor is replaced atomically after the output log is flushed to disk. If
+the state file is corrupt, the harvester exits non-zero instead of treating it
+as a first run: silently reseeding at EOF could otherwise discard unseen login
+events. Monitor the cron exit status and inspect the state file before removing
+it.
+
 ## Rules
 
 | Rule ID | Level | Detects | MITRE |

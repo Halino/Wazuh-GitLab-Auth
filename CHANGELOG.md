@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Write the byte-offset cursor atomically and only after the output log is
+  durable.
+- Treat a corrupt state file as fail-closed instead of silently reseeding at
+  EOF and potentially skipping authentication events.
+
 ### Added
 - Initial release: GitLab authentication harvester and rules for Wazuh.
 - **`gitlab-auth.py`**: tails only the new bytes of GitLab's NGINX access log
