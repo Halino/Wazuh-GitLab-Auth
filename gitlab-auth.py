@@ -59,6 +59,8 @@ No secrets, tokens or GitLab API access are required: this only reads a log file
 import os
 import re
 import json
+import sys
+import tempfile
 
 # --- Configuration (override via environment variables) ---------------------
 LOG = os.environ.get("GITLAB_ACCESS_LOG", "/var/log/gitlab/nginx/gitlab_access.log")
@@ -71,6 +73,43 @@ try:
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
 except OSError:
     STATE = OUT + ".state"
+
+
+def atomic_write(path, data):
+    """Durably replace a state file without exposing a truncated JSON file."""
+    directory = os.path.dirname(path) or "."
+    fd, temporary = tempfile.mkstemp(dir=directory)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def load_state():
+    """Return ({state}, missing); corrupt state is a fail-closed condition."""
+    if not os.path.exists(STATE):
+        return {}, True
+    try:
+        with open(STATE) as fh:
+            state = json.load(fh)
+        if not isinstance(state, dict):
+            raise ValueError("state is not a JSON object")
+        if "offset" in state and int(state["offset"]) < 0:
+            raise ValueError("offset is negative")
+        return state, False
+    except Exception as exc:
+        sys.exit(
+            f"gitlab-auth: state file {STATE!r} is unreadable ({exc}); "
+            "refusing to reseed at EOF because that would skip auth events"
+        )
 
 # GitLab NGINX "combined"-style access log line:
 #   IP - user [time] "METHOD PATH HTTP/x" STATUS bytes "referer" "user-agent"
@@ -110,23 +149,15 @@ def classify(method, path, status):
 
 
 def main():
-    # Load previous byte offset (if any).
-    state = {}
-    if os.path.exists(STATE):
-        try:
-            with open(STATE) as fh:
-                state = json.load(fh)
-        except Exception:
-            state = {}
+    state, state_missing = load_state()
 
     try:
         size = os.path.getsize(LOG)
-    except OSError:
-        print(f"gitlab-auth: access log not found at {LOG}")
-        return
+    except OSError as exc:
+        sys.exit(f"gitlab-auth: access log unavailable at {LOG}: {exc}")
 
     # First run: start at EOF (no backfill of the historical, multi-GB log).
-    off = int(state.get("offset", size))
+    off = size if state_missing else int(state.get("offset", size))
     # File smaller than our offset => it was rotated/truncated: restart at 0.
     if off > size:
         off = 0
@@ -159,10 +190,11 @@ def main():
             }
             out.write(json.dumps(event, ensure_ascii=False) + "\n")
             total += 1
+        out.flush()
+        os.fsync(out.fileno())
 
     state["offset"] = newoff
-    with open(STATE, "w") as fh:
-        json.dump(state, fh)
+    atomic_write(STATE, json.dumps(state))
 
     print(f"gitlab-auth: {total} auth event(s) | offset {off}->{newoff} "
           f"(chunk {newoff - off}B)")
